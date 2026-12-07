@@ -4,9 +4,11 @@ import json
 import os
 import random
 import re
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -318,6 +320,157 @@ def sse_line(event: str, payload: Dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+AGY_MODEL_MAP: Dict[str, str] = {
+    "gemini-4-hydrogen": "gemini-4-hydrogen-medium",
+    "gemini-4-argon": "gemini-pro-orchestrator-argon",
+    "gemini-4-carbon": "gemini-4-carbon-high",
+    "gemini-3.5-flash-lite": "gemini-4-hydrogen-low",
+}
+
+UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE
+)
+
+
+def is_uuid(value: Optional[str]) -> bool:
+    return bool(value and UUID_RE.match(value.strip()))
+
+
+def find_agy_executable() -> Optional[str]:
+    which = shutil.which("agy")
+    if which:
+        return which
+    candidates = [
+        Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe",
+        Path.home() / ".local" / "bin" / "agy.exe",
+        Path.home() / ".local" / "bin" / "agy",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def map_model_for_agy(model: str) -> Optional[str]:
+    clean = (model or "").strip()
+    if not clean or clean == "antigravity-preview-09-2026":
+        return None
+    return AGY_MODEL_MAP.get(clean)
+
+
+def parse_agy_ndjson_event(evt: Dict[str, Any], state: Dict[str, Any]) -> List[Tuple[str, Dict[str, Any]]]:
+    """Maps an `agy --output-format stream-json` NDJSON event to Bridge SSE events."""
+    out: List[Tuple[str, Dict[str, Any]]] = []
+    etype = evt.get("event")
+
+    conv_id = evt.get("conversation_id")
+    if conv_id and not state.get("sent_conv_id"):
+        state["sent_conv_id"] = True
+        out.append(("meta", {"interactionId": conv_id}))
+
+    if etype == "step_update":
+        su = evt.get("step_update") or {}
+        if not conv_id and su.get("conversation_id") and not state.get("sent_conv_id"):
+            state["sent_conv_id"] = True
+            out.append(("meta", {"interactionId": su["conversation_id"]}))
+
+        stype = str(su.get("step_type") or "")
+        step_state = str(su.get("state") or "")
+        step_idx = su.get("step_index", 0)
+        step_id = f"agy_step_{step_idx}"
+
+        if stype == "user_input":
+            return out
+
+        if stype in ("thought", "thinking"):
+            thought_txt = su.get("text_delta") or su.get("thought_delta") or su.get("summary_delta") or ""
+            if thought_txt:
+                out.append(("thought", {"text": thought_txt}))
+            return out
+
+        if stype == "agent_response":
+            thought_txt = su.get("thought_delta") or su.get("thinking_delta") or ""
+            if thought_txt:
+                out.append(("thought", {"text": thought_txt}))
+            delta = su.get("text_delta") or ""
+            if delta:
+                state["streamed_text"] = True
+                out.append(("text", {"text": delta}))
+            return out
+
+        # Tool or other agentic step
+        tool_name = su.get("tool_name") or su.get("name") or stype or "agent_tool"
+        started_steps = state.setdefault("started_steps", set())
+        if step_state == "ACTIVE" and step_id not in started_steps:
+            started_steps.add(step_id)
+            out.append(
+                (
+                    "tool_call",
+                    {
+                        "id": step_id,
+                        "name": tool_name,
+                        "arguments": su.get("arguments") or su.get("input") or {},
+                    },
+                )
+            )
+        elif step_state in ("DONE", "ERROR", "CANCELED"):
+            if step_id not in started_steps:
+                started_steps.add(step_id)
+                out.append(
+                    (
+                        "tool_call",
+                        {
+                            "id": step_id,
+                            "name": tool_name,
+                            "arguments": su.get("arguments") or su.get("input") or {},
+                        },
+                    )
+                )
+            out.append(
+                (
+                    "tool_result",
+                    {
+                        "id": step_id,
+                        "name": tool_name,
+                        "result": su.get("output") or su.get("result") or su.get("summary") or step_state,
+                        "error": step_state == "ERROR",
+                    },
+                )
+            )
+        return out
+
+    if etype == "result":
+        res = evt.get("result") or {}
+        if res.get("conversation_id") and not state.get("sent_conv_id"):
+            state["sent_conv_id"] = True
+            out.append(("meta", {"interactionId": res["conversation_id"]}))
+
+        status = str(res.get("status") or "")
+        if status == "ERROR" or res.get("error"):
+            out.append(("error", {"message": str(res.get("error") or "Erro no Antigravity CLI.")}))
+            return out
+
+        resp_text = res.get("response") or ""
+        if resp_text and not state.get("streamed_text"):
+            state["streamed_text"] = True
+            out.append(("text", {"text": resp_text}))
+
+        usage = res.get("usage") or {}
+        if usage:
+            out.append(
+                (
+                    "usage",
+                    {
+                        "totalTokens": usage.get("total_tokens"),
+                        "inputTokens": usage.get("input_tokens"),
+                        "outputTokens": usage.get("output_tokens"),
+                        "thoughtTokens": usage.get("thinking_tokens"),
+                    },
+                )
+            )
+    return out
+
+
 def create_app(config: Dict[str, Any], log_fn=None) -> Flask:
     app = Flask(__name__)
 
@@ -349,9 +502,11 @@ def create_app(config: Dict[str, Any], log_fn=None) -> Flask:
         if root.exists():
             ws_count = sum(1 for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
         server_key = (config.get("gemini_api_key") or os.environ.get("GEMINI_API_KEY") or "").strip()
+        agy_path = find_agy_executable()
         antigravity_local = bool(
             os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
         )
+        auth_mode = "google-account-cli" if agy_path else ("api-key" if server_key else "none")
         log("GET /api/health")
         return jsonify(
             {
@@ -362,7 +517,9 @@ def create_app(config: Dict[str, Any], log_fn=None) -> Flask:
                 "ramPercent": psutil.virtual_memory().percent,
                 "workspaceRoot": str(root),
                 "workspaceCount": ws_count,
-                "hasServerApiKey": bool(server_key),
+                "hasServerApiKey": bool(server_key or agy_path),
+                "antigravityCliAvailable": bool(agy_path),
+                "authMode": auth_mode,
                 "antigravityLocalAvailable": antigravity_local,
             }
         )
@@ -500,8 +657,9 @@ def create_app(config: Dict[str, Any], log_fn=None) -> Flask:
             or str(config.get("gemini_api_key") or "").strip()
             or os.environ.get("GEMINI_API_KEY", "").strip()
         )
-        if not api_key:
-            return jsonify({"error": "Nenhuma Gemini API Key configurada no iPhone ou no servidor."}), 400
+        agy_path = find_agy_executable()
+        if not api_key and not agy_path:
+            return jsonify({"error": "Nenhuma Gemini API Key configurada e Antigravity CLI (agy) não encontrado."}), 400
 
         ws_name = str(body.get("workspace") or "").strip()
         ws_dir: Optional[Path] = None
@@ -549,6 +707,92 @@ def create_app(config: Dict[str, Any], log_fn=None) -> Flask:
 
         sections.append(prompt)
         full_prompt = "\n\n".join(sections)
+
+        # Prefer Google Account CLI (`agy`) when no explicit API key is supplied
+        if not api_key and agy_path:
+            run_dir = ws_dir if ws_dir else Path(config["workspace_root"])
+            if not run_dir.exists():
+                run_dir = Path.home()
+            log(f"CHAT-CLI [{ws_name or 'no-ws'}] model={model} tools={enable_tools}")
+
+            def generate_cli() -> Generator[str, None, None]:
+                temp_dir: Optional[tempfile.TemporaryDirectory] = None
+                prompt_text = full_prompt
+                if images:
+                    temp_dir = tempfile.TemporaryDirectory()
+                    saved_paths = []
+                    for idx, img in enumerate(images):
+                        mime = str(img.get("mimeType") or "image/jpeg")
+                        ext = "png" if "png" in mime else "jpg"
+                        p = Path(temp_dir.name) / f"iphone_image_{idx}.{ext}"
+                        try:
+                            p.write_bytes(base64.b64decode(img.get("dataBase64", "")))
+                            saved_paths.append(str(p))
+                        except Exception:
+                            pass
+                    if saved_paths:
+                        prompt_text += "\n\n[Imagens anexadas pelo usuário — use view_file se precisar inspecioná-las]:\n" + "\n".join(saved_paths)
+
+                cmd = [agy_path, "-p", prompt_text, "--output-format", "stream-json"]
+                mapped_model = map_model_for_agy(model)
+                if mapped_model:
+                    cmd.extend(["--model", mapped_model])
+                if is_uuid(prev_id):
+                    cmd.extend(["--conversation", str(prev_id)])
+                if bool(body.get("enableTools", True)):
+                    cmd.append("--dangerously-skip-permissions")
+                else:
+                    cmd.extend(["--mode", "plan"])
+
+                creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(run_dir),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=creation_flags,
+                    )
+                except Exception as exc:
+                    if temp_dir:
+                        temp_dir.cleanup()
+                    yield sse_line("error", {"message": f"Falha ao iniciar Antigravity CLI: {exc}"})
+                    return
+
+                state: Dict[str, Any] = {}
+                try:
+                    assert proc.stdout is not None
+                    for raw_line in proc.stdout:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            evt = json.loads(line)
+                        except Exception:
+                            continue
+                        for sse_evt, sse_data in parse_agy_ndjson_event(evt, state):
+                            yield sse_line(sse_evt, sse_data)
+
+                    stderr_txt = proc.stderr.read().strip() if proc.stderr else ""
+                    ret = proc.wait(timeout=10)
+                    if ret != 0 and not state.get("streamed_text"):
+                        if "auth" in stderr_txt.lower() or "login" in stderr_txt.lower():
+                            msg = "Sua conta Google precisa ser autenticada no CLI. Abra o PowerShell e execute `agy` uma vez para fazer login."
+                        else:
+                            msg = stderr_txt or f"Antigravity CLI encerrou com código {ret}."
+                        yield sse_line("error", {"message": msg})
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                    if temp_dir:
+                        temp_dir.cleanup()
+
+                yield sse_line("done", {})
+
+            return Response(generate_cli(), mimetype="text/event-stream")
 
         if images:
             initial_input: Any = [{"type": "text", "text": full_prompt}]
@@ -754,11 +998,13 @@ def launch_gui(app: Flask, config: Dict[str, Any]) -> None:
     lan_url = f"http://{get_lan_ip()}:{config['port']}"
     ts_ip = get_tailscale_ip()
     ts_url = f"http://{ts_ip}:{config['port']}" if ts_ip else "Não detectado"
+    cli_status = "Ativo (Conta Google)" if find_agy_executable() else "Não instalado"
 
     info = QLabel(
         f"Wi-Fi Local:  {lan_url}\n"
         f"Tailscale 4G: {ts_url}\n"
         f"PIN:          {config['pin']}\n"
+        f"Conta Google: {cli_status}\n"
         f"Workspaces:   {config['workspace_root']}"
     )
     info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
